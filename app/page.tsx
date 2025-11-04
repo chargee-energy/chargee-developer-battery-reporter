@@ -17,13 +17,16 @@ export default function Home() {
   const [addresses, setAddresses] = useState<Address[]>([]);
   const [selectedAddressUuid, setSelectedAddressUuid] = useState<string>('');
   const [selectedDate, setSelectedDate] = useState(format(new Date(), 'yyyy-MM-dd'));
+  const [dateRangeMode, setDateRangeMode] = useState<'single' | 'range'>('single');
+  const [startDate, setStartDate] = useState(format(new Date(), 'yyyy-MM-dd'));
+  const [endDate, setEndDate] = useState(format(new Date(), 'yyyy-MM-dd'));
   const [energyData, setEnergyData] = useState<EnergyDataResponse | null>(null);
   const [loadingData, setLoadingData] = useState(false);
   const [marketPrices, setMarketPrices] = useState<any[]>([]);
   const [loadingPrices, setLoadingPrices] = useState(false);
 
   // Battery simulation state
-  const [batteryMode, setBatteryMode] = useState<'none' | 'self-consumption'>('none');
+  const [batteryMode, setBatteryMode] = useState<'none' | 'self-consumption' | 'price-optimization'>('none');
   const [batteryCapacity, setBatteryCapacity] = useState<number>(10); // kWh
   const [batteryPower, setBatteryPower] = useState<number>(5); // kW
   const [minSOC, setMinSOC] = useState<number>(10); // %
@@ -153,7 +156,6 @@ export default function Home() {
   };
 
   const loadMarketPrices = useCallback(async (date: string) => {
-    setLoadingPrices(true);
     try {
       const query = `
         query MarketPrices {
@@ -182,41 +184,130 @@ export default function Home() {
       const result = await response.json();
       
       if (result.data?.marketPrices?.electricityPrices) {
-        setMarketPrices(result.data.marketPrices.electricityPrices);
-      } else {
-        setMarketPrices([]);
+        return result.data.marketPrices.electricityPrices;
       }
+      return [];
     } catch (err: any) {
       console.error('Failed to load market prices:', err);
+      return [];
+    }
+  }, []);
+
+  const loadMarketPricesForRange = useCallback(async (startDate: string, endDate: string) => {
+    setLoadingPrices(true);
+    try {
+      const dates: string[] = [];
+      const currentDate = new Date(startDate);
+      const end = new Date(endDate);
+      
+      while (currentDate <= end) {
+        dates.push(format(currentDate, 'yyyy-MM-dd'));
+        currentDate.setDate(currentDate.getDate() + 1);
+      }
+
+      const pricesPromises = dates.map(date => loadMarketPrices(date));
+      const pricesArrays = await Promise.all(pricesPromises);
+      
+      // Flatten all prices into a single array
+      const allPrices = pricesArrays.flat();
+      setMarketPrices(allPrices);
+    } catch (err: any) {
+      console.error('Failed to load market prices for range:', err);
       setMarketPrices([]);
     } finally {
       setLoadingPrices(false);
     }
-  }, []);
+  }, [loadMarketPrices]);
 
-  const loadEnergyData = useCallback(async () => {
-    if (!selectedAddressUuid || !selectedDate) return;
+  const loadEnergyDataForRange = useCallback(async (startDate: string, endDate: string) => {
+    if (!selectedAddressUuid) return;
 
     setLoadingData(true);
     setError(null);
 
     try {
-      const data = await chargeeApi.getEnergyData(selectedAddressUuid, selectedDate);
-      setEnergyData(data);
+      const dates: string[] = [];
+      const currentDate = new Date(startDate);
+      const end = new Date(endDate);
+      
+      while (currentDate <= end) {
+        dates.push(format(currentDate, 'yyyy-MM-dd'));
+        currentDate.setDate(currentDate.getDate() + 1);
+      }
+
+      const dataPromises = dates.map(date => chargeeApi.getEnergyData(selectedAddressUuid, date));
+      const dataArrays = await Promise.all(dataPromises);
+      
+      // Combine all data, preserving chronological order
+      // Each day's data is already sorted chronologically within that day
+      const combinedData: any[] = [];
+      dataArrays.forEach((dayData, dayIndex) => {
+        if (Array.isArray(dayData) && dayData.length > 0) {
+          combinedData.push(...dayData);
+        }
+      });
+      
+      setEnergyData(combinedData);
     } catch (err: any) {
       setError('Failed to load energy data. Please try again.');
       console.error(err);
     } finally {
       setLoadingData(false);
     }
-  }, [selectedAddressUuid, selectedDate]);
+  }, [selectedAddressUuid]);
 
-  useEffect(() => {
-    if (selectedAddressUuid && selectedDate) {
-      loadEnergyData();
-      loadMarketPrices(selectedDate);
+  const loadEnergyData = useCallback(async () => {
+    if (!selectedAddressUuid) return;
+
+    if (dateRangeMode === 'range') {
+      if (startDate && endDate) {
+        await loadEnergyDataForRange(startDate, endDate);
+      }
+    } else {
+      if (!selectedDate) return;
+
+      setLoadingData(true);
+      setError(null);
+
+      try {
+        const data = await chargeeApi.getEnergyData(selectedAddressUuid, selectedDate);
+        setEnergyData(data);
+      } catch (err: any) {
+        setError('Failed to load energy data. Please try again.');
+        console.error(err);
+      } finally {
+        setLoadingData(false);
+      }
     }
-  }, [selectedAddressUuid, selectedDate, loadEnergyData, loadMarketPrices]);
+  }, [selectedAddressUuid, selectedDate, startDate, endDate, dateRangeMode, loadEnergyDataForRange]);
+
+  const handleCalculate = useCallback(async () => {
+    if (!selectedAddressUuid) {
+      setError('Please select an address first.');
+      return;
+    }
+
+    if (dateRangeMode === 'range') {
+      if (!startDate || !endDate) {
+        setError('Please select both start and end dates.');
+        return;
+      }
+      if (new Date(startDate) > new Date(endDate)) {
+        setError('Start date must be before or equal to end date.');
+        return;
+      }
+      await loadEnergyData();
+      await loadMarketPricesForRange(startDate, endDate);
+    } else {
+      if (!selectedDate) {
+        setError('Please select a date.');
+        return;
+      }
+      await loadEnergyData();
+      const prices = await loadMarketPrices(selectedDate);
+      setMarketPrices(prices);
+    }
+  }, [selectedAddressUuid, selectedDate, startDate, endDate, dateRangeMode, loadEnergyData, loadMarketPrices, loadMarketPricesForRange]);
 
   // Prepare chart data - calculate consumption from cumulative meter readings and group by hour
   const rawChartData = useMemo(() => {
@@ -243,15 +334,16 @@ export default function Home() {
       };
     });
 
-    // Group by hour and sum the values
-    const hourlyData = new Map<string, { delivery: number; return: number; net: number }>();
+    // Group by hour and date, then sum the values
+    const hourlyData = new Map<string, { delivery: number; return: number; net: number; date: string }>();
 
     intervalData.forEach((point) => {
       const date = new Date(point.timestamp);
-      const hourKey = format(date, 'HH:00'); // Format as "00:00", "01:00", etc.
+      const dateStr = format(date, 'yyyy-MM-dd');
+      const hourKey = `${dateStr} ${format(date, 'HH:00')}`; // Include date in key
       
       if (!hourlyData.has(hourKey)) {
-        hourlyData.set(hourKey, { delivery: 0, return: 0, net: 0 });
+        hourlyData.set(hourKey, { delivery: 0, return: 0, net: 0, date: dateStr });
       }
       
       const hourData = hourlyData.get(hourKey)!;
@@ -260,15 +352,23 @@ export default function Home() {
       hourData.net += point.net;
     });
 
-    // Convert to array and sort by hour
+    // Convert to array and sort by date and time
     return Array.from(hourlyData.entries())
-      .map(([time, data]) => ({
-        time,
-        delivery: data.delivery,
-        return: data.return,
-        net: data.net,
-      }))
-      .sort((a, b) => a.time.localeCompare(b.time));
+      .map(([key, data]) => {
+        const [, time] = key.split(' ');
+        return {
+          date: data.date,
+          time,
+          dateTime: `${data.date} ${time}`, // Combined for chart display
+          delivery: data.delivery,
+          return: data.return,
+          net: data.net,
+        };
+      })
+      .sort((a, b) => {
+        const dateCompare = a.date.localeCompare(b.date);
+        return dateCompare !== 0 ? dateCompare : a.time.localeCompare(b.time);
+      });
   }, [energyData]);
 
   // Match market prices to hourly data
@@ -279,8 +379,7 @@ export default function Home() {
 
     return rawChartData.map((hour) => {
       // Find matching price for this hour
-      // Prices are in ISO format with timezone, hours are in "HH:00" format
-      const hourDate = new Date(`${selectedDate}T${hour.time}:00`);
+      const hourDate = new Date(`${hour.date}T${hour.time}:00`);
       
       const matchingPrice = marketPrices.find((price: any) => {
         const priceFrom = new Date(price.from);
@@ -303,15 +402,19 @@ export default function Home() {
 
         return {
           ...hour,
+          dateTime: hour.dateTime || `${hour.date} ${hour.time}`,
           pricePerKWh: totalPricePerKWh,
           cost,
           earnings,
         };
       }
 
-      return hour;
+      return {
+        ...hour,
+        dateTime: hour.dateTime || `${hour.date} ${hour.time}`,
+      };
     });
-  }, [rawChartData, marketPrices, selectedDate]);
+  }, [rawChartData, marketPrices]);
 
   // Battery simulation function
   const simulateBattery = useMemo(() => {
@@ -325,7 +428,159 @@ export default function Home() {
     const maxChargePower = batteryPower; // kW
     const maxDischargePower = batteryPower; // kW
 
-    const simulatedData = chartDataWithPrices.map((hour) => {
+    if (batteryMode === 'price-optimization') {
+      // Price optimization: optimize battery usage based on market prices
+      // Create a copy of data with indices for planning
+      const dataWithIndices = chartDataWithPrices.map((hour: any, index: number) => ({
+        ...hour,
+        originalIndex: index,
+        pricePerKWh: hour.pricePerKWh || 0,
+      }));
+
+      // Sort by price to identify cheapest and most expensive hours
+      const sortedByPrice = [...dataWithIndices].sort((a, b) => 
+        (a.pricePerKWh || 0) - (b.pricePerKWh || 0)
+      );
+
+      // Identify charge and discharge windows
+      // Charge during cheapest 30% of hours, discharge during most expensive 30%
+      const chargeHours = new Set<number>();
+      const dischargeHours = new Set<number>();
+      
+      const hoursToCharge = Math.floor(sortedByPrice.length * 0.3);
+      const hoursToDischarge = Math.floor(sortedByPrice.length * 0.3);
+      
+      for (let i = 0; i < hoursToCharge; i++) {
+        chargeHours.add(sortedByPrice[i].originalIndex);
+      }
+      
+      for (let i = sortedByPrice.length - hoursToDischarge; i < sortedByPrice.length; i++) {
+        dischargeHours.add(sortedByPrice[i].originalIndex);
+      }
+
+      // Simulate hour by hour with price optimization
+      const simulatedData = chartDataWithPrices.map((hour: any, index: number) => {
+        const netConsumption = hour.net;
+        let newSOC = currentSOC;
+        let simulatedNet = netConsumption;
+        let simulatedCost = hour.cost || 0;
+        let simulatedEarnings = hour.earnings || 0;
+        const price = hour.pricePerKWh || 0;
+
+        // Price optimization logic
+        if (chargeHours.has(index)) {
+          // Charge during cheap hours
+          const maxCharge = Math.min(maxChargePower, maxSOCkWh - currentSOC);
+          
+          if (netConsumption < 0) {
+            // We're exporting: use excess to charge battery
+            const exportAmount = Math.abs(netConsumption);
+            const actualCharge = Math.min(maxCharge, exportAmount);
+            newSOC = currentSOC + actualCharge;
+            simulatedNet = -(exportAmount - actualCharge);
+          } else {
+            // We're consuming: charge from grid if price is low enough
+            if (price < 0) {
+              // Negative prices: charge as much as possible (they pay us!)
+              const actualCharge = maxCharge;
+              newSOC = currentSOC + actualCharge;
+              simulatedNet = netConsumption + actualCharge;
+            } else if (price < 0.05 && maxCharge > 0) {
+              // Very low prices (< 5 cents): charge up to available capacity
+              const actualCharge = maxCharge;
+              newSOC = currentSOC + actualCharge;
+              simulatedNet = netConsumption + actualCharge;
+            }
+          }
+          
+          // Recalculate cost/earnings
+          if (hour.pricePerKWh !== undefined) {
+            simulatedCost = simulatedNet > 0 ? simulatedNet * hour.pricePerKWh : 0;
+            simulatedEarnings = simulatedNet < 0 ? Math.abs(simulatedNet) * hour.pricePerKWh : 0;
+          }
+        } else if (dischargeHours.has(index)) {
+          // Discharge during expensive hours
+          const maxDischarge = Math.min(maxDischargePower, currentSOC - minSOCkWh);
+          
+          if (netConsumption > 0) {
+            // Replace expensive grid consumption with battery
+            const actualDischarge = Math.min(maxDischarge, netConsumption);
+            newSOC = currentSOC - actualDischarge;
+            simulatedNet = netConsumption - actualDischarge;
+            
+            // Recalculate cost
+            if (hour.pricePerKWh !== undefined) {
+              simulatedCost = simulatedNet > 0 ? simulatedNet * hour.pricePerKWh : 0;
+            }
+          } else if (price < 0) {
+            // Negative prices: discharge to export more (make money)
+            if (maxDischarge > 0) {
+              const actualDischarge = maxDischarge;
+              newSOC = currentSOC - actualDischarge;
+              simulatedNet = netConsumption - actualDischarge; // More negative = more export
+              
+              // Recalculate earnings
+              if (hour.pricePerKWh !== undefined) {
+                simulatedEarnings = simulatedNet < 0 ? Math.abs(simulatedNet) * hour.pricePerKWh : 0;
+              }
+            }
+          } else if (price > 0.2 && maxDischarge > 0) {
+            // High prices: discharge even if we're exporting to maximize savings
+            // This replaces expensive export with battery discharge
+            const actualDischarge = Math.min(maxDischarge, maxDischargePower);
+            newSOC = currentSOC - actualDischarge;
+            simulatedNet = netConsumption - actualDischarge;
+            
+            if (hour.pricePerKWh !== undefined) {
+              simulatedEarnings = simulatedNet < 0 ? Math.abs(simulatedNet) * hour.pricePerKWh : 0;
+            }
+          }
+        } else {
+          // Normal hours: balance based on price and consumption
+          if (netConsumption > 0) {
+            // Consuming: discharge if price is moderate to high
+            if (price > 0.1) {
+              const maxDischarge = Math.min(maxDischargePower, currentSOC - minSOCkWh);
+              const actualDischarge = Math.min(maxDischarge, netConsumption);
+              newSOC = currentSOC - actualDischarge;
+              simulatedNet = netConsumption - actualDischarge;
+              
+              if (hour.pricePerKWh !== undefined) {
+                simulatedCost = simulatedNet > 0 ? simulatedNet * hour.pricePerKWh : 0;
+              }
+            }
+          } else if (netConsumption < 0 && price < 0.1) {
+            // Exporting during moderate/low prices: charge battery
+            const exportAmount = Math.abs(netConsumption);
+            const maxCharge = Math.min(maxChargePower, maxSOCkWh - currentSOC);
+            const actualCharge = Math.min(maxCharge, exportAmount);
+            newSOC = currentSOC + actualCharge;
+            simulatedNet = -(exportAmount - actualCharge);
+            
+            if (hour.pricePerKWh !== undefined) {
+              simulatedEarnings = simulatedNet < 0 ? Math.abs(simulatedNet) * hour.pricePerKWh : 0;
+            }
+          }
+        }
+
+        // Ensure SOC stays within bounds
+        newSOC = Math.max(minSOCkWh, Math.min(maxSOCkWh, newSOC));
+        currentSOC = newSOC;
+
+        return {
+          ...hour,
+          net: simulatedNet,
+          batterySOC: (currentSOC / batteryCapacity) * 100,
+          cost: simulatedCost,
+          earnings: simulatedEarnings,
+        };
+      });
+
+      return simulatedData;
+    }
+
+    // Self-consumption mode (existing logic)
+    const simulatedData = chartDataWithPrices.map((hour: any) => {
       const netConsumption = hour.net; // kWh for this hour
       let newSOC = currentSOC;
       let simulatedNet = netConsumption;
@@ -386,7 +641,7 @@ export default function Home() {
     if (chartData.length === 0) return null;
 
     const totals = chartData.reduce(
-      (acc, point) => ({
+      (acc, point: any) => ({
         delivery: acc.delivery + point.delivery,
         return: acc.return + point.return,
         net: acc.net + point.net,
@@ -398,6 +653,48 @@ export default function Home() {
 
     return totals;
   }, [chartData]);
+
+  // Calculate totals without battery (for comparison)
+  const totalsWithoutBattery = useMemo(() => {
+    if (chartDataWithPrices.length === 0) return null;
+
+    const totals = chartDataWithPrices.reduce(
+      (acc, point: any) => ({
+        cost: acc.cost + (point.cost || 0),
+        earnings: acc.earnings + (point.earnings || 0),
+      }),
+      { cost: 0, earnings: 0 }
+    );
+
+    return totals;
+  }, [chartDataWithPrices]);
+
+  // Calculate average price per kWh
+  const averagePrice = useMemo(() => {
+    if (chartDataWithPrices.length === 0) return null;
+
+    const pricesWithValues = chartDataWithPrices.filter((hour: any) => hour.pricePerKWh !== undefined);
+    if (pricesWithValues.length === 0) return null;
+
+    const totalPrice = pricesWithValues.reduce((sum: number, hour: any) => sum + (hour.pricePerKWh || 0), 0);
+    return totalPrice / pricesWithValues.length;
+  }, [chartDataWithPrices]);
+
+  // Calculate delta (savings from battery)
+  const batteryDelta = useMemo(() => {
+    if (!dailyTotals || !totalsWithoutBattery) return null;
+
+    const costWithoutBattery = totalsWithoutBattery.cost - totalsWithoutBattery.earnings;
+    const costWithBattery = dailyTotals.cost - dailyTotals.earnings;
+    const savings = costWithoutBattery - costWithBattery;
+
+    return {
+      costWithoutBattery,
+      costWithBattery,
+      savings,
+      savingsPercentage: costWithoutBattery > 0 ? (savings / costWithoutBattery) * 100 : 0,
+    };
+  }, [dailyTotals, totalsWithoutBattery]);
 
   if (!isAuthenticated) {
     return (
@@ -535,17 +832,61 @@ export default function Home() {
 
           {/* Date Selection */}
           {selectedAddressUuid && (
-            <div>
-              <label htmlFor="date" className="block text-sm font-medium text-gray-700 mb-2">
-                Select Date
-              </label>
-              <input
-                type="date"
-                id="date"
-                value={selectedDate}
-                onChange={(e) => setSelectedDate(e.target.value)}
-                className="block w-full px-3 py-2 border border-gray-300 bg-white rounded-md shadow-sm focus:outline-none focus:ring-indigo-500 focus:border-indigo-500 sm:text-sm"
-              />
+            <div className="space-y-4">
+              <div>
+                <label className="block text-sm font-medium text-gray-700 mb-2">
+                  Date Selection Mode
+                </label>
+                <select
+                  value={dateRangeMode}
+                  onChange={(e) => setDateRangeMode(e.target.value as 'single' | 'range')}
+                  className="block w-full px-3 py-2 border border-gray-300 bg-white rounded-md shadow-sm focus:outline-none focus:ring-indigo-500 focus:border-indigo-500 sm:text-sm"
+                >
+                  <option value="single">Single Date</option>
+                  <option value="range">Date Range</option>
+                </select>
+              </div>
+              {dateRangeMode === 'single' ? (
+                <div>
+                  <label htmlFor="date" className="block text-sm font-medium text-gray-700 mb-2">
+                    Select Date
+                  </label>
+                  <input
+                    type="date"
+                    id="date"
+                    value={selectedDate}
+                    onChange={(e) => setSelectedDate(e.target.value)}
+                    className="block w-full px-3 py-2 border border-gray-300 bg-white rounded-md shadow-sm focus:outline-none focus:ring-indigo-500 focus:border-indigo-500 sm:text-sm"
+                  />
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <div>
+                    <label htmlFor="startDate" className="block text-sm font-medium text-gray-700 mb-2">
+                      Start Date
+                    </label>
+                    <input
+                      type="date"
+                      id="startDate"
+                      value={startDate}
+                      onChange={(e) => setStartDate(e.target.value)}
+                      className="block w-full px-3 py-2 border border-gray-300 bg-white rounded-md shadow-sm focus:outline-none focus:ring-indigo-500 focus:border-indigo-500 sm:text-sm"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="endDate" className="block text-sm font-medium text-gray-700 mb-2">
+                      End Date
+                    </label>
+                    <input
+                      type="date"
+                      id="endDate"
+                      value={endDate}
+                      onChange={(e) => setEndDate(e.target.value)}
+                      className="block w-full px-3 py-2 border border-gray-300 bg-white rounded-md shadow-sm focus:outline-none focus:ring-indigo-500 focus:border-indigo-500 sm:text-sm"
+                    />
+                  </div>
+                </div>
+              )}
             </div>
           )}
 
@@ -562,11 +903,12 @@ export default function Home() {
                 <select
                   id="batteryMode"
                   value={batteryMode}
-                  onChange={(e) => setBatteryMode(e.target.value as 'none' | 'self-consumption')}
+                  onChange={(e) => setBatteryMode(e.target.value as 'none' | 'self-consumption' | 'price-optimization')}
                   className="block w-full px-3 py-2 border border-gray-300 bg-white rounded-md shadow-sm focus:outline-none focus:ring-indigo-500 focus:border-indigo-500 sm:text-sm"
                 >
                   <option value="none">No Battery Simulation</option>
                   <option value="self-consumption">Self-Consumption Mode</option>
+                  <option value="price-optimization">Price Optimization Mode</option>
                 </select>
               </div>
 
@@ -651,6 +993,19 @@ export default function Home() {
             </div>
           )}
 
+          {/* Calculate Button */}
+          {selectedAddressUuid && (
+            <div className="border-t pt-6">
+              <button
+                onClick={handleCalculate}
+                disabled={loadingData || loadingPrices}
+                className="w-full px-6 py-3 bg-indigo-600 text-white font-medium rounded-md hover:bg-indigo-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-indigo-500 disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                {loadingData || loadingPrices ? 'Calculating...' : 'Calculate'}
+              </button>
+            </div>
+          )}
+
           {/* Energy Data Graph */}
           {selectedAddressUuid && (
             <div className="mt-8">
@@ -663,9 +1018,46 @@ export default function Home() {
                 )}
               </h2>
               
+              {/* Battery Comparison - Show delta when battery is enabled */}
+              {batteryMode !== 'none' && batteryDelta && (
+                <div className="mb-6 border-t pt-6">
+                  <h3 className="text-lg font-semibold text-gray-900 mb-4">Battery Impact Analysis</h3>
+                  <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
+                    <div className="bg-gray-50 border border-gray-200 rounded-lg p-4">
+                      <div className="text-sm text-gray-600 font-medium">Cost Without Battery</div>
+                      <div className="text-2xl font-bold text-gray-900">€{batteryDelta.costWithoutBattery.toFixed(2)}</div>
+                      <div className="text-xs text-gray-500 mt-1">Total energy cost</div>
+                    </div>
+                    <div className="bg-blue-50 border border-blue-200 rounded-lg p-4">
+                      <div className="text-sm text-blue-600 font-medium">Cost With Battery</div>
+                      <div className="text-2xl font-bold text-blue-900">€{batteryDelta.costWithBattery.toFixed(2)}</div>
+                      <div className="text-xs text-blue-500 mt-1">After battery optimization</div>
+                    </div>
+                    <div className={`rounded-lg p-4 ${batteryDelta.savings >= 0 ? 'bg-green-50 border border-green-200' : 'bg-red-50 border border-red-200'}`}>
+                      <div className={`text-sm font-medium ${batteryDelta.savings >= 0 ? 'text-green-600' : 'text-red-600'}`}>
+                        {batteryDelta.savings >= 0 ? 'Total Savings' : 'Additional Cost'}
+                      </div>
+                      <div className={`text-2xl font-bold ${batteryDelta.savings >= 0 ? 'text-green-900' : 'text-red-900'}`}>
+                        €{Math.abs(batteryDelta.savings).toFixed(2)}
+                      </div>
+                      <div className={`text-xs mt-1 ${batteryDelta.savings >= 0 ? 'text-green-500' : 'text-red-500'}`}>
+                        {batteryDelta.savings >= 0 ? 'Money saved' : 'Extra cost'}
+                      </div>
+                    </div>
+                    <div className="bg-purple-50 border border-purple-200 rounded-lg p-4">
+                      <div className="text-sm text-purple-600 font-medium">Savings Percentage</div>
+                      <div className={`text-2xl font-bold ${batteryDelta.savings >= 0 ? 'text-purple-900' : 'text-red-900'}`}>
+                        {batteryDelta.savingsPercentage >= 0 ? '+' : ''}{batteryDelta.savingsPercentage.toFixed(1)}%
+                      </div>
+                      <div className="text-xs text-purple-500 mt-1">Cost reduction</div>
+                    </div>
+                  </div>
+                </div>
+              )}
+
               {/* Daily Summary */}
               {dailyTotals && (
-                <div className="mb-6 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-5 gap-4">
+                <div className="mb-6 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-6 gap-4">
                   <div className="bg-red-50 border border-red-200 rounded-lg p-4">
                     <div className="text-sm text-red-600 font-medium">Total Delivery</div>
                     <div className="text-2xl font-bold text-red-900">{dailyTotals.delivery.toFixed(3)} kWh</div>
@@ -708,6 +1100,13 @@ export default function Home() {
                       </div>
                     </div>
                   )}
+                  {averagePrice !== null && (
+                    <div className="bg-indigo-50 border border-indigo-200 rounded-lg p-4">
+                      <div className="text-sm text-indigo-600 font-medium">Average Price</div>
+                      <div className="text-2xl font-bold text-indigo-900">€{averagePrice.toFixed(4)}/kWh</div>
+                      <div className="text-xs text-indigo-500 mt-1">Average market price</div>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -721,7 +1120,7 @@ export default function Home() {
                     <ComposedChart data={chartData}>
                       <CartesianGrid strokeDasharray="3 3" />
                       <XAxis 
-                        dataKey="time" 
+                        dataKey={dateRangeMode === 'range' ? 'dateTime' : 'time'}
                         angle={-45}
                         textAnchor="end"
                         height={80}
@@ -738,23 +1137,39 @@ export default function Home() {
                           domain={[0, 100]}
                         />
                       )}
+                      <YAxis 
+                        yAxisId="price"
+                        orientation="right"
+                        label={{ value: 'Price (€/kWh)', angle: 90, position: 'insideRight' }}
+                        offset={batteryMode !== 'none' ? 80 : 0}
+                        domain={['dataMin', 'dataMax']}
+                        tickFormatter={(value) => `€${value.toFixed(3)}`}
+                      />
                       <Tooltip 
                         formatter={(value: number, name: string, props: any) => {
                           if (name === 'Battery SOC') {
                             return `${value.toFixed(1)}%`;
                           }
+                          if (name === 'Price') {
+                            return `€${value.toFixed(4)}/kWh`;
+                          }
                           if (name === 'Net Consumption') {
                             const payload = props?.payload;
                             if (payload?.pricePerKWh) {
                               return [
-                                `${value >= 0 ? '+' : ''}${value.toFixed(3)} kWh | €${payload.pricePerKWh.toFixed(4)}/kWh`,
+                                `${value >= 0 ? '+' : ''}${value.toFixed(3)} kWh`,
                                 name
                               ];
                             }
                           }
                           return `${value >= 0 ? '+' : ''}${value.toFixed(3)} kWh`;
                         }}
-                        labelFormatter={(label) => `Time: ${label}`}
+                        labelFormatter={(label) => {
+                          if (dateRangeMode === 'range') {
+                            return `Date & Time: ${label}`;
+                          }
+                          return `Time: ${label}`;
+                        }}
                       />
                       <Legend />
                       <Bar 
@@ -763,6 +1178,17 @@ export default function Home() {
                         fill="#3b82f6" 
                         name="Net Consumption"
                       />
+                      {chartData.some((d: any) => d.pricePerKWh !== undefined) && (
+                        <Line 
+                          yAxisId="price"
+                          type="linear"
+                          dataKey="pricePerKWh" 
+                          stroke="#10b981" 
+                          strokeWidth={2}
+                          name="Price"
+                          dot={false}
+                        />
+                      )}
                       {batteryMode !== 'none' && simulateBattery && (
                         <Line 
                           yAxisId="right"
