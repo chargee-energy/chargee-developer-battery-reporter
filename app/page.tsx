@@ -436,36 +436,59 @@ export default function Home() {
     const maxDischargePower = batteryPower; // kW
 
     if (batteryMode === 'price-optimization') {
-      // Price optimization: optimize battery usage based on market prices
-      // Create a copy of data with indices for planning
-      const dataWithIndices = chartDataWithPrices.map((hour: any, index: number) => ({
-        ...hour,
-        originalIndex: index,
-        pricePerKWh: hour.pricePerKWh || 0,
-      }));
-
-      // Sort by price to identify cheapest and most expensive hours
-      const sortedByPrice = [...dataWithIndices].sort((a, b) => 
-        (a.pricePerKWh || 0) - (b.pricePerKWh || 0)
-      );
-
-      // Identify charge and discharge windows
-      // Charge during cheapest 30% of hours, discharge during most expensive 30%
-      const chargeHours = new Set<number>();
-      const dischargeHours = new Set<number>();
+      // Price optimization: maximize charge/discharge cycles within 24-hour windows
+      // Strategy: Charge during lowest prices, discharge during highest prices
+      // to maximize profit from price arbitrage
       
-      const hoursToCharge = Math.floor(sortedByPrice.length * 0.3);
-      const hoursToDischarge = Math.floor(sortedByPrice.length * 0.3);
+      // Group data into 24-hour windows
+      const windows: Array<Array<{ hour: any; index: number; price: number }>> = [];
+      let currentWindow: Array<{ hour: any; index: number; price: number }> = [];
       
-      for (let i = 0; i < hoursToCharge; i++) {
-        chargeHours.add(sortedByPrice[i].originalIndex);
-      }
+      chartDataWithPrices.forEach((hour: any, index: number) => {
+        currentWindow.push({
+          hour,
+          index,
+          price: hour.pricePerKWh || 0,
+        });
+        
+        // Start new window every 24 hours
+        if (currentWindow.length >= 24) {
+          windows.push([...currentWindow]);
+          currentWindow = [];
+        }
+      });
       
-      for (let i = sortedByPrice.length - hoursToDischarge; i < sortedByPrice.length; i++) {
-        dischargeHours.add(sortedByPrice[i].originalIndex);
+      // Add remaining hours as a partial window
+      if (currentWindow.length > 0) {
+        windows.push(currentWindow);
       }
 
-      // Simulate hour by hour with price optimization
+      // Plan charge/discharge strategy for each 24-hour window
+      const chargeDischargePlan = new Map<number, 'charge' | 'discharge' | 'none'>();
+      
+      windows.forEach((window) => {
+        if (window.length === 0) return;
+        
+        // Sort hours by price (lowest to highest)
+        const sortedByPrice = [...window].sort((a, b) => a.price - b.price);
+        
+        // Plan: Charge during cheapest hours, discharge during most expensive hours
+        // We want to maximize cycles, so we'll charge/discharge as much as possible
+        const chargeCount = Math.floor(window.length * 0.4); // Charge during cheapest 40%
+        const dischargeCount = Math.floor(window.length * 0.4); // Discharge during most expensive 40%
+        
+        // Mark charge hours (cheapest)
+        for (let i = 0; i < chargeCount; i++) {
+          chargeDischargePlan.set(sortedByPrice[i].index, 'charge');
+        }
+        
+        // Mark discharge hours (most expensive)
+        for (let i = sortedByPrice.length - dischargeCount; i < sortedByPrice.length; i++) {
+          chargeDischargePlan.set(sortedByPrice[i].index, 'discharge');
+        }
+      });
+
+      // Simulate hour by hour with optimized charge/discharge plan
       const simulatedData = chartDataWithPrices.map((hour: any, index: number) => {
         const netConsumption = hour.net;
         let newSOC = currentSOC;
@@ -473,10 +496,10 @@ export default function Home() {
         let simulatedCost = hour.cost || 0;
         let simulatedEarnings = hour.earnings || 0;
         const price = hour.pricePerKWh || 0;
+        const action = chargeDischargePlan.get(index) || 'none';
 
-        // Price optimization logic
-        if (chargeHours.has(index)) {
-          // Charge during cheap hours
+        if (action === 'charge') {
+          // Charge during planned cheap hours - maximize charging
           const maxCharge = Math.min(maxChargePower, maxSOCkWh - currentSOC);
           
           if (netConsumption < 0) {
@@ -486,14 +509,8 @@ export default function Home() {
             newSOC = currentSOC + actualCharge;
             simulatedNet = -(exportAmount - actualCharge);
           } else {
-            // We're consuming: charge from grid if price is low enough
-            if (price < 0) {
-              // Negative prices: charge as much as possible (they pay us!)
-              const actualCharge = maxCharge;
-              newSOC = currentSOC + actualCharge;
-              simulatedNet = netConsumption + actualCharge;
-            } else if (price < 0.05 && maxCharge > 0) {
-              // Very low prices (< 5 cents): charge up to available capacity
+            // Charge from grid to maximize battery capacity for later discharge
+            if (maxCharge > 0) {
               const actualCharge = maxCharge;
               newSOC = currentSOC + actualCharge;
               simulatedNet = netConsumption + actualCharge;
@@ -505,47 +522,33 @@ export default function Home() {
             simulatedCost = simulatedNet > 0 ? simulatedNet * hour.pricePerKWh : 0;
             simulatedEarnings = simulatedNet < 0 ? Math.abs(simulatedNet) * hour.pricePerKWh : 0;
           }
-        } else if (dischargeHours.has(index)) {
-          // Discharge during expensive hours
+        } else if (action === 'discharge') {
+          // Discharge during planned expensive hours - maximize discharging
           const maxDischarge = Math.min(maxDischargePower, currentSOC - minSOCkWh);
           
-          if (netConsumption > 0) {
-            // Replace expensive grid consumption with battery
-            const actualDischarge = Math.min(maxDischarge, netConsumption);
-            newSOC = currentSOC - actualDischarge;
-            simulatedNet = netConsumption - actualDischarge;
-            
-            // Recalculate cost
-            if (hour.pricePerKWh !== undefined) {
-              simulatedCost = simulatedNet > 0 ? simulatedNet * hour.pricePerKWh : 0;
-            }
-          } else if (price < 0) {
-            // Negative prices: discharge to export more (make money)
-            if (maxDischarge > 0) {
+          if (maxDischarge > 0) {
+            if (netConsumption > 0) {
+              // Replace expensive grid consumption with battery
+              const actualDischarge = Math.min(maxDischarge, netConsumption);
+              newSOC = currentSOC - actualDischarge;
+              simulatedNet = netConsumption - actualDischarge;
+            } else {
+              // Discharge to export more (make money from high prices)
               const actualDischarge = maxDischarge;
               newSOC = currentSOC - actualDischarge;
               simulatedNet = netConsumption - actualDischarge; // More negative = more export
-              
-              // Recalculate earnings
-              if (hour.pricePerKWh !== undefined) {
-                simulatedEarnings = simulatedNet < 0 ? Math.abs(simulatedNet) * hour.pricePerKWh : 0;
-              }
             }
-          } else if (price > 0.2 && maxDischarge > 0) {
-            // High prices: discharge even if we're exporting to maximize savings
-            // This replaces expensive export with battery discharge
-            const actualDischarge = Math.min(maxDischarge, maxDischargePower);
-            newSOC = currentSOC - actualDischarge;
-            simulatedNet = netConsumption - actualDischarge;
             
+            // Recalculate cost/earnings
             if (hour.pricePerKWh !== undefined) {
+              simulatedCost = simulatedNet > 0 ? simulatedNet * hour.pricePerKWh : 0;
               simulatedEarnings = simulatedNet < 0 ? Math.abs(simulatedNet) * hour.pricePerKWh : 0;
             }
           }
         } else {
-          // Normal hours: balance based on price and consumption
+          // No planned action: use self-consumption strategy
           if (netConsumption > 0) {
-            // Consuming: discharge if price is moderate to high
+            // Consuming: discharge if we have capacity and price is moderate to high
             if (price > 0.1) {
               const maxDischarge = Math.min(maxDischargePower, currentSOC - minSOCkWh);
               const actualDischarge = Math.min(maxDischarge, netConsumption);
@@ -557,7 +560,7 @@ export default function Home() {
               }
             }
           } else if (netConsumption < 0 && price < 0.1) {
-            // Exporting during moderate/low prices: charge battery
+            // Exporting during low prices: charge battery if we have capacity
             const exportAmount = Math.abs(netConsumption);
             const maxCharge = Math.min(maxChargePower, maxSOCkWh - currentSOC);
             const actualCharge = Math.min(maxCharge, exportAmount);
