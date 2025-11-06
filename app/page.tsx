@@ -5,6 +5,11 @@ import { chargeeApi, Group, Address, EnergyDataResponse } from '@/lib/chargee-ap
 import { format } from 'date-fns';
 import { ComposedChart, Bar, Line, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer } from 'recharts';
 
+// Helper function to truncate to 3 decimal places without rounding
+const truncateTo3Decimals = (value: number): number => {
+  return Math.floor(value * 1000) / 1000;
+};
+
 export default function Home() {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -353,6 +358,8 @@ export default function Home() {
     });
 
     // Convert to array and sort by date and time
+    // Note: We keep full precision for hourly values to preserve accuracy when summing
+    // Truncation only happens at display time for individual values and for the final total
     return Array.from(hourlyData.entries())
       .map(([key, data]) => {
         const [, time] = key.split(' ');
@@ -360,8 +367,8 @@ export default function Home() {
           date: data.date,
           time,
           dateTime: `${data.date} ${time}`, // Combined for chart display
-          delivery: data.delivery,
-          return: data.return,
+          delivery: data.delivery, // Keep full precision for accurate summation
+          return: data.return, // Keep full precision for accurate summation
           net: data.net,
         };
       })
@@ -637,22 +644,78 @@ export default function Home() {
   }, [simulateBattery, chartDataWithPrices]);
 
   // Calculate daily totals for summary
+  // For cumulative meters, calculate totals directly from first and last readings per day
+  // This ensures accuracy and matches manual calculations
   const dailyTotals = useMemo(() => {
-    if (chartData.length === 0) return null;
+    if (chartData.length === 0 || !energyData || !Array.isArray(energyData) || energyData.length === 0) return null;
 
-    const totals = chartData.reduce(
+    // Determine which dates to include in the calculation
+    const datesToInclude = new Set<string>();
+    if (dateRangeMode === 'range') {
+      const currentDate = new Date(startDate);
+      const end = new Date(endDate);
+      while (currentDate <= end) {
+        datesToInclude.add(format(currentDate, 'yyyy-MM-dd'));
+        currentDate.setDate(currentDate.getDate() + 1);
+      }
+    } else {
+      datesToInclude.add(selectedDate);
+    }
+
+    // Group raw energy data by date, filtering to only selected dates
+    const dailyRawData = new Map<string, Array<{ time: string; delivery: number; return: number }>>();
+    
+    energyData.forEach((point) => {
+      const date = new Date(point.time);
+      const dateStr = format(date, 'yyyy-MM-dd');
+      
+      // Only include dates that are in the selected range
+      if (datesToInclude.has(dateStr)) {
+        if (!dailyRawData.has(dateStr)) {
+          dailyRawData.set(dateStr, []);
+        }
+        dailyRawData.get(dateStr)!.push({
+          time: point.time,
+          delivery: point.delivery,
+          return: point.return,
+        });
+      }
+    });
+
+    // Calculate delivery and return totals from first and last readings per day
+    let totalDelivery = 0;
+    let totalReturn = 0;
+    
+    dailyRawData.forEach((readings, dateStr) => {
+      if (readings.length > 0) {
+        // Sort by time
+        const sorted = readings.sort((a, b) => new Date(a.time).getTime() - new Date(b.time).getTime());
+        const first = sorted[0];
+        const last = sorted[sorted.length - 1];
+        
+        totalDelivery += last.delivery - first.delivery;
+        totalReturn += last.return - first.return;
+      }
+    });
+
+    // Calculate cost and earnings from hourly chart data
+    const costEarnings = chartData.reduce(
       (acc, point: any) => ({
-        delivery: acc.delivery + point.delivery,
-        return: acc.return + point.return,
-        net: acc.net + point.net,
         cost: acc.cost + (point.cost || 0),
         earnings: acc.earnings + (point.earnings || 0),
       }),
-      { delivery: 0, return: 0, net: 0, cost: 0, earnings: 0 }
+      { cost: 0, earnings: 0 }
     );
 
-    return totals;
-  }, [chartData]);
+    // Truncate delivery and return to 3 decimals without rounding
+    return {
+      delivery: truncateTo3Decimals(totalDelivery),
+      return: truncateTo3Decimals(totalReturn),
+      net: truncateTo3Decimals(totalDelivery - totalReturn),
+      cost: costEarnings.cost,
+      earnings: costEarnings.earnings,
+    };
+  }, [chartData, energyData, dateRangeMode, startDate, endDate, selectedDate]);
 
   // Calculate totals without battery (for comparison)
   const totalsWithoutBattery = useMemo(() => {
