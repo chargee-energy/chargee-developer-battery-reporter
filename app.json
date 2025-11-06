@@ -1,0 +1,25 @@
+{
+  "name": "chargee-developer-battery-reporter",
+  "description": "A Next.js frontend application for providing home battery advice based on historical household consumption data",
+  "repository": "https://github.com/yourusername/chargee-developer-battery-reporter",
+  "logo": "https://node-js-sample.herokuapp.com/node.png",
+  "keywords": ["nextjs", "react", "energy", "battery"],
+  "buildpacks": [
+    {
+      "url": "heroku/nodejs"
+    }
+  ],
+  "env": {
+    "NODE_ENV": {
+      "required": true,
+      "value": "production"
+    }
+  },
+  "formation": {
+    "web": {
+      "quantity": 1,
+      "size": "basic"
+    }
+  }
+}
+

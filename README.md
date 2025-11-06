@@ -12,13 +12,29 @@ A Next.js frontend application for providing home battery advice based on histor
 
 ## Getting Started
 
-### Installation
+### Option 1: Using Docker (Recommended)
+
+#### Development Mode
+```bash
+docker-compose -f docker-compose.dev.yml up
+```
+
+#### Production Mode
+```bash
+docker-compose up --build
+```
+
+The application will be available at [http://localhost:3000](http://localhost:3000)
+
+### Option 2: Local Development
+
+#### Installation
 
 ```bash
 npm install
 ```
 
-### Development
+#### Development
 
 Run the development server:
 
@@ -28,7 +44,7 @@ npm run dev
 
 Open [http://localhost:3000](http://localhost:3000) in your browser.
 
-### Build
+#### Build
 
 Build the application for production:
 
@@ -41,6 +57,52 @@ Start the production server:
 ```bash
 npm start
 ```
+
+## Deployment
+
+### Heroku Deployment
+
+#### Prerequisites
+- Heroku CLI installed ([Install Heroku CLI](https://devcenter.heroku.com/articles/heroku-cli))
+- Heroku account
+
+#### Deploy to Heroku
+
+1. **Login to Heroku:**
+```bash
+heroku login
+```
+
+2. **Create a new Heroku app:**
+```bash
+heroku create your-app-name
+```
+
+3. **Deploy:**
+```bash
+git push heroku main
+```
+
+Or if you're using a different branch:
+```bash
+git push heroku your-branch:main
+```
+
+4. **Open your app:**
+```bash
+heroku open
+```
+
+#### Using Heroku Git (Alternative)
+
+If you prefer to use Heroku Git directly:
+
+```bash
+heroku git:remote -a your-app-name
+git push heroku main
+```
+
+The application will be automatically built and deployed. The `Procfile` tells Heroku to run `npm start` which starts the Next.js production server.
 
 ## API Integration
 
